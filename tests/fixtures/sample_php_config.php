@@ -2,10 +2,15 @@
 
 namespace App\Support;
 
+function config($key, $default = null)
+{
+    return $default;
+}
+
 class Throttle
 {
-    public const int DEFAULT_PER_SECOND = 60;
-    public const int DEFAULT_PER_DAY = 10000;
+    public const DEFAULT_PER_SECOND = 60;
+    public const DEFAULT_PER_DAY = 10000;
 }
 
 class RateLimiter
