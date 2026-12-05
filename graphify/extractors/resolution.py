@@ -1,7 +1,7 @@
 """resolution — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, cast
 from pathlib import Path
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 from graphify.extractors.models import _TsCallableScopeFacts
@@ -16,7 +16,8 @@ from graphify.extractors.base import (  # noqa: F401
 from graphify.extractors.python_scope import _python_param_shadow_checker
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
-from graphify.rcfile import effective_suffix, get_language_overrides
+from graphify.rcfile import effective_suffix, get_language_overrides, set_language_overrides
+import bisect
 import functools
 import hashlib
 import json
@@ -37,6 +38,20 @@ _WORKSPACE_MANIFEST_NAMES = ("pnpm-workspace.yaml", "package.json")
 # resolved start directory. Same lifetime rule as _TSCONFIG_ALIAS_CACHE: no
 # mtime component, so extract() clears it per run.
 _PACKAGE_IMPORTS_CACHE: "dict[str, tuple[Path, dict] | None]" = {}
+
+# Nearest tsconfig/jsconfig walk result per resolved start directory.
+# Every JS/TS resolution asked the same question and each miss probed two names
+# per ancestor; read-only for a run, cleared per extract().
+_JS_CONFIG_DIR_CACHE: "dict[str, tuple[Path, Path] | None]" = {}
+
+# Nearest pnpm/npm workspace root per resolved start directory, same
+# lifetime as _JS_CONFIG_DIR_CACHE.
+_WORKSPACE_ROOT_DIR_CACHE: "dict[str, Path | None]" = {}
+
+# Go module (go.mod directory, module path) per source directory.
+# The walk probes go.mod at every ancestor for every file; the answer depends
+# only on the directory and the tree, so one probe per directory per run.
+_GO_MODULE_DIR_CACHE: "dict[Path, tuple[Path | None, str | None]]" = {}
 
 _JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs")
 
@@ -272,14 +287,31 @@ def _find_js_config(start_dir: Path) -> "tuple[Path, Path] | None":
     configures resolution in jsconfig.json got no aliases at all (#2153).
     tsconfig.json wins when both sit in one directory, matching tsc and editors,
     which consult jsconfig.json only when there is no tsconfig.json.
+
+    Memoized per start directory. Every JS/TS file resolution
+    asked this the same question, and each miss walks every ancestor probing two
+    names: 166k ``exists()`` calls on a 1.8k-file Go+TS slice. The answer is a
+    pure function of the directory and the tree, and extract() clears the memo
+    per run so config edits in a long-lived watch/MCP process are still seen.
     """
-    current = _resolve_cached(start_dir)
+    try:
+        key = str(_resolve_cached(start_dir))
+    except OSError:
+        key = str(start_dir)
+    if key in _JS_CONFIG_DIR_CACHE:
+        return _JS_CONFIG_DIR_CACHE[key]
+    current = Path(key)
+    found: "tuple[Path, Path] | None" = None
     for candidate in [current, *current.parents]:
         for name in ("tsconfig.json", "jsconfig.json"):
             config = candidate / name
             if config.exists():
-                return config, candidate
-    return None
+                found = (config, candidate)
+                break
+        if found is not None:
+            break
+    _JS_CONFIG_DIR_CACHE[key] = found
+    return found
 
 def _load_tsconfig_aliases(start_dir: Path) -> dict[str, list[str]]:
     """Walk up from start_dir to find tsconfig/jsconfig.json and return compilerOptions.paths aliases.
@@ -411,10 +443,18 @@ def _resolve_tsconfig_alias(raw: str, aliases: dict[str, list[str]],
     return first
 
 def _find_workspace_root(start_dir: Path) -> Path | None:
-    current = _resolve_cached(start_dir)
+    try:
+        key = str(_resolve_cached(start_dir))
+    except OSError:
+        key = str(start_dir)
+    if key in _WORKSPACE_ROOT_DIR_CACHE:
+        return _WORKSPACE_ROOT_DIR_CACHE[key]
+    current = Path(key)
+    found: Path | None = None
     for candidate in [current, *current.parents]:
         if (candidate / "pnpm-workspace.yaml").exists():
-            return candidate
+            found = candidate
+            break
         package_json = candidate / "package.json"
         if package_json.is_file():
             try:
@@ -422,8 +462,10 @@ def _find_workspace_root(start_dir: Path) -> Path | None:
             except Exception:
                 continue
             if "workspaces" in data:
-                return candidate
-    return None
+                found = candidate
+                break
+    _WORKSPACE_ROOT_DIR_CACHE[key] = found
+    return found
 
 def _pnpm_workspace_globs(workspace_file: Path) -> list[str]:
     globs: list[str] = []
@@ -893,8 +935,20 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     aliases = _load_tsconfig_aliases(start_dir)
     hit = _resolve_tsconfig_alias(raw, aliases,
                                   base_url=_load_tsconfig_base_url(start_dir))
+    # A matching alias whose targets all miss on disk yields a phantom
+    # candidate. tsc then falls back to normal module resolution, so keep
+    # the phantom only as a last resort and let package imports and workspace
+    # packages resolve first: a catch-all `"*": ["./*"]` alias must not cut an
+    # app off from its workspace packages (#5714).
+    alias_fallback: Path | None = None
     if hit is not None:
-        return _resolve_js_import_path(hit)
+        alias_path = _resolve_js_import_path(hit)
+        try:
+            if alias_path.is_file():
+                return alias_path
+        except OSError:
+            pass
+        alias_fallback = alias_path
 
     # Node subpath imports (`#services/foo` via package.json `imports`). Tried
     # after tsconfig `paths` so an explicit alias keeps precedence (#1269).
@@ -906,6 +960,9 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     workspace_hit = _resolve_workspace_import(raw, start_dir)
     if workspace_hit is not None:
         return workspace_hit
+
+    if alias_fallback is not None:
+        return alias_fallback
 
     # Unmapped `@/` project-root convention fallback (#3357).
     # Active ONLY when NO tsconfig.json or jsconfig.json exists anywhere in the upward tree.
@@ -1090,16 +1147,12 @@ def _svelte_mask_non_script(src: str) -> tuple[str, str | None]:
     return "".join(chars), lang
 
 
-def _memo_cwd(path_str: str) -> str:
-    """The cwd part of a path-memo key: empty for an absolute path (#perf).
-
-    An absolute path resolves the same from any working directory, so only a
-    relative one keys on the cwd. That saves an ``os.getcwd()`` syscall on
-    every memo hit. Host rules are the right ones here: a driveless ``\\x``
-    on Windows depends on the current drive, and ``Path.is_absolute()``
-    keeps it keyed on the cwd.
-    """
-    return "" if Path(path_str).is_absolute() else os.getcwd()
+from graphify.paths import (  # noqa: E402,F401  (re-exported; one memo for every phase)
+    _cached_realpath,
+    _is_absolute_path_str,
+    _memo_cwd,
+    resolve_cached as _resolve_cached,
+)
 
 
 @functools.lru_cache(maxsize=65536)
@@ -1118,7 +1171,7 @@ def _cached_source_key(source_file: str, root_str: str, _cwd: str) -> str:
     """
     source_path = Path(source_file)
     try:
-        return str(source_path.resolve().relative_to(root_str))
+        return str(_resolve_cached(source_path).relative_to(root_str))
     except Exception:
         return str(source_path)
 
@@ -1148,14 +1201,16 @@ def _retarget_imports_to_context_file_nodes(
     """
     if not context_nodes:
         return
+    from graphify.build import _is_file_node_label
+
     batch_sources = {_node_disambiguation_source_key(node, root) for node in nodes}
     file_ids: dict[str, set[str]] = {}
     for node in context_nodes:
         source = str(node.get("source_file") or "")
         nid = node.get("id")
-        if not source or not isinstance(nid, str) or node.get("label") != Path(source).name:
+        if not isinstance(nid, str) or not _is_file_node_label(node.get("label"), source):
             continue
-        key = _source_key(source, root)
+        key = _source_key(str(root / source), root)
         if key and key not in batch_sources:
             file_ids.setdefault(key, set()).add(nid)
     if not file_ids:
@@ -1182,6 +1237,7 @@ def _disambiguate_colliding_node_ids(
     raw_calls: list[dict],
     root: Path,
     context_nodes: "list[dict] | None" = None,
+    context_stub_ids: "Iterable[str] | None" = None,
 ) -> None:
     """Rewrite only colliding node IDs, using source path as the disambiguator.
 
@@ -1198,6 +1254,11 @@ def _disambiguate_colliding_node_ids(
     the include would stay on the bare ``foo`` a full build never uses. An
     import edge whose stamped target file is outside the batch therefore takes
     the id that file's file node already has.
+
+    ``context_stub_ids`` are the bare ids of sourceless stubs such a file holds
+    salted (``b_swift_int`` for a type ``Int`` two files reference). A batch
+    stub with one of these ids collides with it just as it would in a full
+    build, so it is salted with its own path even when it is alone in the batch.
     """
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
@@ -1217,10 +1278,13 @@ def _disambiguate_colliding_node_ids(
 
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
+    taken_stub_ids = frozenset(context_stub_ids or ())
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
-            continue
+            # Alone in this batch, but a file outside it holds the same stub.
+            if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
+                continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
         # ``_make_id(source_key, old_id)`` — source_key is the raw repo-relative
@@ -1362,33 +1426,11 @@ def _is_type_like_definition(node: dict) -> bool:
         return False
     return node.get("file_type") == "code"
 
-@functools.lru_cache(maxsize=65536)
-def _cached_realpath(path_str: str, _cwd: str) -> Path:
-    return Path(path_str).resolve()
-
-
-def _resolve_cached(path: "Path | str") -> Path:
-    """``Path.resolve()`` with a per-path memo, cwd-keyed when relative (#perf).
-
-    The symbol-resolution passes resolve the same few hundred corpus paths
-    once per FACT — per import, per export, per use, per node — which on
-    Windows walks ``nt._getfinalpathname`` every time: 44k resolve calls and
-    ~15s of a sequential 364-file extract after the source-key memo alone.
-    Results are stable within a run (files do not move mid-extract); the cwd
-    is part of the key so a relative path resolved after a chdir misses the
-    cache instead of replaying a stale answer. Raises exactly like
-    ``Path.resolve()`` — callers keep their own try/except — and an
-    exception is never cached.
-    """
-    path_str = str(path)
-    return _cached_realpath(path_str, _memo_cwd(path_str))
-
-
 def _js_source_path(source_file: str, root: Path) -> Path | None:
     if not source_file:
         return None
     path = Path(source_file)
-    if not path.is_absolute():
+    if not _is_absolute_path_str(source_file):
         path = root / path
     try:
         return _resolve_cached(path)
@@ -1419,6 +1461,10 @@ def _apply_symbol_resolution_facts(
             edge.pop("_require_imported_name", None)
             edge.pop("_require_target_file", None)
         return
+
+    # Every node, edge and new edge maps its source_file to a resolved path. A
+    # corpus has far fewer files than nodes and edges, so resolve each string once.
+    js_source_path = functools.cache(functools.partial(_js_source_path, root=root))
 
     path_by_resolved: dict[Path, Path] = {}
     real_inputs: set[Path] = set()
@@ -1473,7 +1519,7 @@ def _apply_symbol_resolution_facts(
             if (not nid or nid in _fresh_node_ids
                     or (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
                 continue
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None or source_path in _fresh_paths:
                 continue
             raw_label = str(node.get("label", "")).strip()
@@ -1494,7 +1540,7 @@ def _apply_symbol_resolution_facts(
         if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
             continue
         source_file = str(node.get("source_file", ""))
-        source_path = _js_source_path(source_file, root)
+        source_path = js_source_path(source_file)
         if source_path is None:
             continue
         if source_path in coindexed_targets:
@@ -1537,7 +1583,7 @@ def _apply_symbol_resolution_facts(
     if facts.imports:
         declared: dict[tuple[Path, str], str] = {}
         for node in nodes:
-            node_path = _js_source_path(str(node.get("source_file") or ""), root)
+            node_path = js_source_path(str(node.get("source_file") or ""))
             if node_path is None:
                 continue
             label = str(node.get("label") or "").strip()
@@ -1552,7 +1598,7 @@ def _apply_symbol_resolution_facts(
         for edge in edges:
             if edge.get("relation") != "references":
                 continue
-            edge_source = _js_source_path(str(edge.get("source_file") or ""), root)
+            edge_source = js_source_path(str(edge.get("source_file") or ""))
             if edge_source is not None:
                 refs_by_source.setdefault(edge_source, []).append(edge)
         for fact in facts.imports:
@@ -1593,13 +1639,13 @@ def _apply_symbol_resolution_facts(
             str(edge.get("target")),
             str(edge.get("relation")),
             str(edge.get("context") or ""),
-            _js_source_path(str(edge.get("source_file") or ""), root),
+            js_source_path(str(edge.get("source_file") or "")),
         )
         for edge in edges
     }
 
     def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False) -> None:
-        key = (source, target, relation, context or "", _js_source_path(str(source_path), root))
+        key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             return
         existing_edges.add(key)
@@ -1887,7 +1933,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "re_exports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -1897,7 +1943,7 @@ def _apply_symbol_resolution_facts(
             if edge.get("target") != expected:
                 continue
             candidates, _ = exported_candidates(
-                (_resolve_cached(export_fact.target_path), export_fact.target_name), frozenset()
+                (_resolve_cached(cast(Path, export_fact.target_path)), export_fact.target_name), frozenset()
             )
             if len(candidates) == 1:
                 origin = next(iter(candidates))
@@ -1953,12 +1999,12 @@ def _apply_symbol_resolution_facts(
         fresh_paths = {_resolve_cached(path) for path in paths}
         for node in nodes + [
             node for node in resolution_context_nodes or []
-            if _js_source_path(str(node.get("source_file", "")), root) not in fresh_paths
+            if js_source_path(str(node.get("source_file", ""))) not in fresh_paths
         ]:
             if not node.get("_callable"):
                 continue
             callable_node_ids.add(str(node["id"]))
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None:
                 continue
             key = (source_path, str(node.get("label", "")), str(node.get("source_location", "")))
@@ -1967,7 +2013,7 @@ def _apply_symbol_resolution_facts(
         for call in raw_calls:
             if (not call.get("is_member_call") or call.get("_js_construct") or call.get("ts_this_field")):
                 continue
-            source_path = _js_source_path(str(call.get("source_file", "")), root)
+            source_path = js_source_path(str(call.get("source_file", "")))
             if source_path is None:
                 continue
             receiver = str(call.get("receiver") or "")
@@ -2026,7 +2072,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "imports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -2053,7 +2099,7 @@ def _apply_symbol_resolution_facts(
     provisional_by_loc: dict[tuple[Path, str], list[dict]] = {}
     for edge in edges:
         if edge.get("relation") == "imports_from" and edge.get("context") == "import":
-            src = _js_source_path(str(edge.get("source_file", "")), root)
+            src = js_source_path(str(edge.get("source_file", "")))
             loc = edge.get("source_location")
             if src is not None and loc:
                 provisional_by_loc.setdefault((src, loc), []).append(edge)
@@ -2137,11 +2183,12 @@ def _apply_symbol_resolution_facts(
     # canonicalizes — or drop it when no file node id is available.
     owned = {str(n.get("id")) for n in nodes}
     scoped_call_targets: set[tuple[Path, str]] = set()
-    if has_scoped_import_calls:
+    has_scoped_local_calls = any(use.scoped_local_function for use in facts.uses)
+    if has_scoped_import_calls or has_scoped_local_calls:
         for node in (*nodes, *(resolution_context_nodes or ())):
             if not node.get("_callable"):
                 continue
-            path = _js_source_path(str(node.get("source_file") or ""), root)
+            path = js_source_path(str(node.get("source_file") or ""))
             label = str(node.get("label") or "").strip().strip("()").lstrip(".")
             if node.get("_callable_class"):
                 # A same-named TypeScript type and function share an id. The
@@ -2192,7 +2239,7 @@ def _apply_symbol_resolution_facts(
             # alphanumeric suffix is a child node id (`classid_methodname`), so
             # matching it would wrongly steal a class member's edge (e.g. a
             # type-annotated field's reference) onto a preceding method.
-            _js_source_path(str(n.get("source_file") or ""), root) == file_path
+            js_source_path(str(n.get("source_file") or "")) == file_path
         )]
         if len(candidates) < 2:
             return source_id
@@ -2210,6 +2257,20 @@ def _apply_symbol_resolution_facts(
 
     for use_fact in facts.uses:
         file_path = _resolve_cached(use_fact.file_path)
+        if use_fact.scoped_local_function:
+            # A `const alias = localFn` call: localFn must be exactly one
+            # module-level function declaration, already indexed as a callable.
+            decl_lines = {entry_line for entry_path, entry_name, entry_line
+                          in facts.js_module_function_lines
+                          if entry_path == file_path and entry_name == use_fact.local_name}
+            if len(decl_lines) != 1 or use_fact.source_id not in owned:
+                continue
+            origin = (file_path, use_fact.local_name)
+            if origin in scoped_call_targets and origin not in member_symbol_keys:
+                add_edge(use_fact.source_id, symbol_nodes[origin], use_fact.relation,
+                         use_fact.context, use_fact.line, use_fact.file_path,
+                         target_file=str(path_by_resolved.get(origin[0], origin[0])))
+            continue
         if use_fact.scoped_import is not None:
             candidates, _ = exported_candidates(use_fact.scoped_import, frozenset(), values_only=True)
             if len(candidates) != 1 or use_fact.source_id not in owned:
@@ -2613,7 +2674,57 @@ def _ts_heritage_clause_entries(clause_node, source: bytes) -> list[str]:
                 out.append(text)
     return out
 
-def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]]) -> None:
+_TS_GENERIC_DECL_TYPES = frozenset({
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+    "interface_declaration",
+    "method_definition",
+    "method_signature",
+    "abstract_method_signature",
+    "function_declaration",
+    "function_signature",
+    "function_expression",
+    "arrow_function",
+    "type_alias_declaration",
+})
+
+
+def _ts_collect_type_param_names(decl_node, source: bytes) -> set[str]:
+    names: set[str] = set()
+    for child in decl_node.children:
+        if child.type != "type_parameters":
+            continue
+        for param in child.children:
+            if param.type != "type_parameter":
+                continue
+            name_node = param.child_by_field_name("name")
+            if name_node is None:
+                name_node = next((c for c in param.children if c.type == "type_identifier"), None)
+            if name_node is not None:
+                name = _read_text(name_node, source).strip()
+                if name:
+                    names.add(name)
+    return names
+
+
+def _ts_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
+    names: set[str] = set()
+    cur = node
+    while cur is not None:
+        if cur.type in _TS_GENERIC_DECL_TYPES:
+            names.update(_ts_collect_type_param_names(cur, source))
+        cur = cur.parent
+    return frozenset(names)
+
+
+def _ts_collect_type_refs(
+    node,
+    source: bytes,
+    generic: bool,
+    out: list[tuple[str, str]],
+    skip: frozenset[str] = frozenset(),
+) -> None:
     """Walk a TS type annotation tree; append (name, role) tuples.
 
     role is 'type' for the outermost type position and 'generic_arg' for entries
@@ -2625,11 +2736,11 @@ def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[st
     if t == "type_annotation":
         for c in node.children:
             if c.is_named:
-                _ts_collect_type_refs(c, source, generic, out)
+                _ts_collect_type_refs(c, source, generic, out, skip)
         return
     if t in ("type_identifier", "identifier"):
         name = _read_text(node, source)
-        if name and name not in _JS_PRIMITIVE_TYPES:
+        if name and name not in _JS_PRIMITIVE_TYPES and name not in skip:
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "nested_type_identifier":
@@ -2641,25 +2752,27 @@ def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[st
         name_node = node.child_by_field_name("name")
         if name_node is not None:
             text = _read_text(name_node, source).rsplit(".", 1)[-1]
-            if text and text not in _JS_PRIMITIVE_TYPES:
+            unqualified = name_node.type != "nested_type_identifier"
+            if text and text not in _JS_PRIMITIVE_TYPES and not (unqualified and text in skip):
                 out.append((text, "generic_arg" if generic else "type"))
         else:
             for c in node.children:
                 if c.type in ("type_identifier", "nested_type_identifier"):
                     text = _read_text(c, source).rsplit(".", 1)[-1]
-                    if text and text not in _JS_PRIMITIVE_TYPES:
+                    unqualified = c.type == "type_identifier"
+                    if text and text not in _JS_PRIMITIVE_TYPES and not (unqualified and text in skip):
                         out.append((text, "generic_arg" if generic else "type"))
                     break
         for c in node.children:
             if c.type == "type_arguments":
                 for sub in c.children:
                     if sub.is_named:
-                        _ts_collect_type_refs(sub, source, True, out)
+                        _ts_collect_type_refs(sub, source, True, out, skip)
         return
     if node.is_named:
         for c in node.children:
             if c.is_named:
-                _ts_collect_type_refs(c, source, generic, out)
+                _ts_collect_type_refs(c, source, generic, out, skip)
 
 def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str,
                             facts: _SymbolResolutionFacts) -> None:
@@ -2710,6 +2823,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
     if body is None:
         return
 
+    class_skip = _ts_type_parameters_in_scope(class_node, source)
     for member in body.children:
         m_line = member.start_point[0] + 1
         if member.type in ("method_definition", "method_signature", "abstract_method_signature"):
@@ -2718,6 +2832,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
                 continue
             method_name = _read_text(name_node, source)
             method_nid = _make_id(class_nid, method_name)
+            method_skip = _ts_type_parameters_in_scope(member, source)
             params = member.child_by_field_name("parameters")
             if params is not None:
                 for p in params.children:
@@ -2727,7 +2842,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
                     if type_anno is None:
                         continue
                     refs: list[tuple[str, str]] = []
-                    _ts_collect_type_refs(type_anno, source, False, refs)
+                    _ts_collect_type_refs(type_anno, source, False, refs, method_skip)
                     for name, role in refs:
                         ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
                         facts.uses.append(
@@ -2736,7 +2851,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
             return_type = member.child_by_field_name("return_type")
             if return_type is not None:
                 refs = []
-                _ts_collect_type_refs(return_type, source, False, refs)
+                _ts_collect_type_refs(return_type, source, False, refs, method_skip)
                 for name, role in refs:
                     ctx = "generic_arg" if role == "generic_arg" else "return_type"
                     facts.uses.append(
@@ -2751,7 +2866,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
             if type_anno is None:
                 continue
             refs = []
-            _ts_collect_type_refs(type_anno, source, False, refs)
+            _ts_collect_type_refs(type_anno, source, False, refs, class_skip)
             for name, role in refs:
                 ctx = "generic_arg" if role == "generic_arg" else "field"
                 facts.uses.append(
@@ -2960,12 +3075,80 @@ def _collect_js_module_value_bindings(path: Path, root_node, source: bytes, fact
                     facts.js_module_value_aliases.add((path, alias, target))
 
 
+def _js_facts_for_chunk_task(
+    task: tuple[list[Path], dict[Path, _TsCallableScopeFacts], list[dict], bool],
+) -> tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]:
+    """Pool task: the serial collector over one contiguous run of files."""
+    paths, ts_callable_scopes, raw_calls, collect_runtime_bindings = task
+    facts, member_facts = _SymbolResolutionFacts(), _SymbolResolutionFacts()
+    _collect_js_symbol_resolution_facts(
+        paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
+        collect_runtime_bindings=collect_runtime_bindings, member_facts=member_facts,
+    )
+    return facts, member_facts.uses
+
+
+def _js_facts_worker_init(language_overrides: dict[str, str]) -> None:
+    """Pool initializer: spawned workers start with no overrides or raised recursion limit."""
+    import gc
+
+    from graphify.extract import _raise_recursion_limit
+
+    set_language_overrides(language_overrides)
+    _raise_recursion_limit()
+    # A forked worker shares the parent's whole extraction heap. A cyclic
+    # collection walking it would write to every inherited object and copy
+    # those pages into the worker; none of it is garbage here.
+    gc.freeze()
+
+
+def _js_facts_parallel(
+    js_paths: list[Path],
+    ts_callable_scopes: dict[Path, _TsCallableScopeFacts],
+    scope_calls: dict[str, list[dict]],
+    collect_runtime_bindings: bool,
+    workers: int,
+) -> list[tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]] | None:
+    """Per-chunk JS/TS facts via a process pool, in ``js_paths`` order."""
+    import concurrent.futures
+
+    try:
+        from graphify.extract import _spawn_cannot_reimport_main
+
+        if _spawn_cannot_reimport_main():
+            return None
+    except Exception:
+        pass
+    # Each task ships only its own files' scopes and scoped calls. The corpus-wide
+    # runtime-binding switch is decided here, not from a chunk's own scopes.
+    size = max(1, -(-len(js_paths) // (workers * 4)))
+    tasks = []
+    for start in range(0, len(js_paths), size):
+        chunk = js_paths[start:start + size]
+        tasks.append((
+            chunk,
+            {path: ts_callable_scopes[path] for path in chunk if path in ts_callable_scopes},
+            [call for name in dict.fromkeys(map(str, chunk)) for call in scope_calls.get(name, ())],
+            collect_runtime_bindings,
+        ))
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_js_facts_worker_init,
+            initargs=(get_language_overrides(),),
+        ) as pool:
+            return list(pool.map(_js_facts_for_chunk_task, tasks))
+    except Exception:
+        return None
+
+
 def _collect_js_symbol_resolution_facts(
     paths: list[Path], facts: _SymbolResolutionFacts, *,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
     raw_calls: list[dict] | None = None,
     exports_only: bool = False,
     collect_runtime_bindings: bool = False,
+    member_facts: _SymbolResolutionFacts | None = None,
 ) -> None:
     js_paths = [
         path for path in paths
@@ -2974,7 +3157,10 @@ def _collect_js_symbol_resolution_facts(
     if not js_paths:
         return
     ts_callable_scopes = ts_callable_scopes or {}
-    collect_runtime_bindings |= any(import_alias_calls for _, _, import_alias_calls in ts_callable_scopes.values())
+    collect_runtime_bindings |= any(
+        import_alias_calls or local_alias_calls
+        for _, _, import_alias_calls, local_alias_calls in ts_callable_scopes.values()
+    )
     scope_calls: dict[str, list[dict]] = {}
     if ts_callable_scopes:
         scoped_files = {str(path) for path in ts_callable_scopes}
@@ -2984,16 +3170,34 @@ def _collect_js_symbol_resolution_facts(
                     and not call.get("indirect")):
                 scope_calls.setdefault(source_file, []).append(call)
 
+    # Class-member uses follow all call uses, so every fact list keeps the serial order:
+    # chunks merge in path order, and the member uses of every chunk go last.
+    workers = 1
+    if not exports_only and member_facts is None:
+        workers = _fact_workers(len(js_paths), "GRAPHIFY_JS_FACT_WORKERS")
+    if workers > 1:
+        results = _js_facts_parallel(
+            js_paths, ts_callable_scopes, scope_calls, collect_runtime_bindings, workers,
+        )
+        if results is not None:
+            member_uses: list[_SymbolUseFact] = []
+            for chunk_facts, chunk_member_uses in results:
+                _extend_symbol_resolution_facts(facts, chunk_facts)
+                member_uses.extend(chunk_member_uses)
+            facts.uses.extend(member_uses)
+            return
+
     # One parse per file, dropped before the next: holding every file's source and syntax tree
-    # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
-    # all call uses, so every fact list keeps its order.
-    member_facts = _SymbolResolutionFacts()
+    # across the passes held the whole corpus (1.9 GB on Next.js).
+    defer_member_uses = member_facts is not None
+    member_facts = member_facts if member_facts is not None else _SymbolResolutionFacts()
     for path in js_paths:
         parsed = _parse_js_tree(path)
         if parsed is None:
             continue
         source, root_node = parsed
-        owned_bodies, local_offsets, import_alias_calls = ts_callable_scopes.get(path, ({}, [], []))
+        owned_bodies, local_offsets, import_alias_calls, local_alias_calls = ts_callable_scopes.get(
+            path, ({}, [], [], []))
         scoped_imports: dict[str, list[tuple[Path, str]]] = {}
         if collect_runtime_bindings:
             _collect_js_module_value_bindings(_resolve_cached(path), root_node, source, facts)
@@ -3266,6 +3470,11 @@ def _collect_js_symbol_resolution_facts(
                     path, caller_id, imported_name, "calls", "call", line, scoped_import=origins[0],
                 ))
 
+        for caller_id, target_name, line in local_alias_calls:
+            facts.uses.append(_SymbolUseFact(
+                path, caller_id, target_name, "calls", "call", line, scoped_local_function=True,
+            ))
+
         stem = _file_stem(path)
         for node in indexed:
             if node.type not in (
@@ -3282,7 +3491,8 @@ def _collect_js_symbol_resolution_facts(
                 continue
             class_nid = _make_id(stem, class_name)
             _ts_walk_class_members(node, source, path, class_nid, member_facts)
-    facts.uses.extend(member_facts.uses)
+    if not defer_member_uses:
+        facts.uses.extend(member_facts.uses)
 
 def _parse_python_tree(path: Path):
     """Parse one Python file to ``(source, root_node)``, or ``None`` on any error.
@@ -3317,6 +3527,22 @@ def _walk_python_tree(node):
         current = stack.pop()
         yield current
         stack.extend(reversed(current.children))
+
+@functools.cache
+def _python_reference_queries():
+    """Compiled once: the nodes ``_resolve_cross_file_imports`` acts on.
+
+    Capturing them in C replaces a Python walk over every node of every file.
+    Captures are not returned in document order, so callers sort them.
+    """
+    import tree_sitter_python as tspython
+    from tree_sitter import Language, Query
+    language = Language(tspython.language())
+    structure = Query(
+        language,
+        "(import_from_statement) @import (class_definition) @definition (function_definition) @definition",
+    )
+    return structure, Query(language, "(identifier) @identifier")
 
 def _python_import_from_module(node, source: bytes) -> tuple[int, str] | None:
     level = 0
@@ -3718,6 +3944,294 @@ def _python_call_identifier(node, source: bytes) -> str | None:
         return _read_text(function_node, source)
     return None
 
+_PythonImportBinding = tuple[str, str, str | None]
+_PythonImportScopes = dict[str, tuple[tuple[int, int], ...]]
+
+
+def _extend_symbol_resolution_facts(
+    facts: _SymbolResolutionFacts, per_file: _SymbolResolutionFacts
+) -> None:
+    facts.declarations.extend(per_file.declarations)
+    facts.imports.extend(per_file.imports)
+    facts.aliases.extend(per_file.aliases)
+    facts.exports.extend(per_file.exports)
+    facts.star_exports.extend(per_file.star_exports)
+    facts.namespace_exports.extend(per_file.namespace_exports)
+    facts.uses.extend(per_file.uses)
+    facts.module_imports.extend(per_file.module_imports)
+    facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
+    facts.js_module_function_lines.update(per_file.js_module_function_lines)
+
+
+def _collect_python_facts_for_path(
+    path: Path,
+    root: Path,
+    ambiguous_python_modules: set[str] | frozenset[str],
+) -> tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]:
+    facts = _SymbolResolutionFacts()
+    parsed = _parse_python_tree(path)
+    if parsed is None:
+        return facts, {}, {}
+    source, root_node = parsed
+    imported_names: dict[str, _PythonImportBinding] = {}
+    local_import_scopes: dict[str, list[tuple[int, int]]] = {}
+    top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
+
+    # A function-local import binds its name only inside that function's own
+    # body, not the whole file: tag every import_from_statement found while
+    # walking each top-level def/method body with that body's own (plain,
+    # unsalted) id, the same id a bare call inside it gets as its
+    # facts.uses source_id below. _apply_symbol_resolution_facts then binds
+    # the alias only for a use whose source_id matches, so it cannot leak
+    # into an unrelated sibling function's own same-named call (#5421's
+    # second, deferred scenario -- distinct from local_import_scopes above,
+    # which guards the separate raw_calls direct-call fallback for #5229).
+    import_scope_by_node_id: dict[int, str] = {}
+    for scope_source_id, body in top_level_bodies:
+        for node in _walk_python_tree(body):
+            if node.type == "import_from_statement":
+                import_scope_by_node_id[node.id] = scope_source_id
+
+    for node in _walk_python_tree(root_node):
+        imported_pairs: list[tuple[str, str]] = []
+        if node.type in ("import_statement", "import_from_statement"):
+            imported_pairs = _python_imported_names(node, source)
+            scope = node.parent
+            while scope is not None and scope.type not in (
+                "module", "function_definition", "class_definition", "lambda",
+            ):
+                scope = scope.parent
+            if scope is not None and scope.type == "function_definition":
+                for _, local in imported_pairs:
+                    local_import_scopes.setdefault(local, []).append(
+                        (scope.start_byte, scope.end_byte)
+                    )
+        if node.type != "import_from_statement":
+            continue
+        module = _python_import_from_module(node, source)
+        if module is None:
+            continue
+        level, module_name = module
+        if level == 0 and _make_id(module_name) in ambiguous_python_modules:
+            continue
+        target_path = _resolve_python_module_path(module_name, path, root, level)
+        if node.parent is not None and node.parent.type == "module":
+            for imported, local in imported_pairs:
+                imported_names[local] = (
+                    imported,
+                    module_name if level == 0 else "",
+                    str(target_path) if target_path is not None else None,
+                )
+        if target_path is not None:
+            # #1146: `from pkg import submod` — if the target is a package
+            # (__init__.py) and an imported name matches a submodule file on
+            # disk, emit a file-level import edge to that submodule rather
+            # than only to the package.
+            pkg_dir = (
+                target_path.parent
+                if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
+                else None
+            )
+        else:
+            # A PEP 420 namespace package: the module names a directory with
+            # no __init__.py, so there is no module file to resolve to, but
+            # the names it imports can still be submodule files on disk.
+            # Without this branch `from . import brain` in such a package
+            # emitted nothing, and `brain.think()` never became an edge.
+            pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
+            if pkg_dir is None:
+                continue
+        for imported_name, local_name in imported_pairs:
+            line = node.start_point[0] + 1
+            if pkg_dir is not None:
+                sub_py = pkg_dir / f"{imported_name}.py"
+                sub_pkg = pkg_dir / imported_name / "__init__.py"
+                submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
+                if submodule is None:
+                    submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
+                if submodule is not None:
+                    imported_module = (
+                        f"{module_name}.{imported_name}"
+                        if module_name else imported_name
+                    )
+                    if (
+                        level == 0
+                        and _make_id(imported_module) in ambiguous_python_modules
+                    ):
+                        continue
+                    facts.module_imports.append((path, submodule, line, local_name))
+                    continue
+            if target_path is None:
+                continue  # a namespace package owns no symbols of its own to bind
+            facts.imports.append(
+                _SymbolImportFact(
+                    path, local_name, target_path, imported_name, line,
+                    import_scope_by_node_id.get(node.id),
+                )
+            )
+            if path.stem == "__init__" and not _python_import_in_function(node):
+                # A function-local import in a package __init__ binds only inside that
+                # function; it is not a package re-export (review of #5428).
+                facts.exports.append(
+                    _SymbolExportFact(
+                        path,
+                        local_name,
+                        line,
+                        target_path=target_path,
+                        target_name=imported_name,
+                    )
+                )
+
+    param_shadowed = _python_param_shadow_checker(source)
+    for source_id, body in top_level_bodies:
+        for node in _walk_python_tree(body):
+            imported_name = _python_call_identifier(node, source)
+            if imported_name is None:
+                continue
+            # A parameter named like an import hides it (#5418).
+            if param_shadowed(node, imported_name):
+                continue
+            facts.uses.append(
+                _SymbolUseFact(
+                    path,
+                    source_id,
+                    imported_name,
+                    "calls",
+                    "call",
+                    node.start_point[0] + 1,
+                )
+            )
+    frozen_scopes: _PythonImportScopes = {
+        local: tuple(ranges) for local, ranges in local_import_scopes.items()
+    }
+    return facts, imported_names, frozen_scopes
+
+
+def _apply_python_import_bindings(
+    path: Path,
+    root_resolved: Path,
+    calls_by_file: dict[Path, list[dict]],
+    imported_names: dict[str, _PythonImportBinding],
+    local_import_scopes: _PythonImportScopes,
+) -> None:
+    # Constrain direct-call fallback to the explicitly imported name and
+    # module, including imports the fact resolver could not resolve (#5229).
+    # Only unconditional top-level imports apply file-wide. For explicitly
+    # supplied files outside the scan root, failure to resolve a module does
+    # not establish that it is external; retain their existing fallback.
+    resolved_path = _resolve_cached(path)
+    if not resolved_path.is_relative_to(root_resolved):
+        return
+    for call in calls_by_file.get(resolved_path, []):
+        if call.get("callee") in imported_names:
+            scopes = local_import_scopes.get(call["callee"], ())
+            site = call.get("_python_call_site")
+            if scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
+                continue  # A nearer import shadows the module binding.
+            call["_python_import_binding"] = imported_names[call["callee"]]
+
+
+# A spawn pool start is ~1-3 s on Windows (spawn + grammar import), so this
+# fan-out only pays for itself above a few hundred Python files. Below that the
+# serial pass is usually as fast or faster; measure with
+# GRAPHIFY_PY_FACT_WORKERS=<n> to force a worker count on a smaller corpus.
+# The JS/TS fan-out costs about the same per file, and shares this threshold
+# (GRAPHIFY_JS_FACT_WORKERS forces its count).
+_PY_FACTS_PARALLEL_MIN_FILES = 400
+
+
+def _python_fact_workers(n_files: int) -> int:
+    """Worker count for the Python fact fan-out; 1 means "stay in this process"."""
+    return _fact_workers(n_files, "GRAPHIFY_PY_FACT_WORKERS")
+
+
+def _fact_workers(n_files: int, env_var: str) -> int:
+    """Worker count for a per-file fact fan-out; ``env_var`` forces a count."""
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        try:
+            forced = int(raw)
+        except ValueError:
+            forced = 0
+        if forced > 0:
+            return max(1, min(forced, n_files))
+    if n_files < _PY_FACTS_PARALLEL_MIN_FILES:
+        return 1
+    cpu = os.cpu_count() or 4
+    # The Windows git hooks export GRAPHIFY_MAX_WORKERS=1 to keep rebuilds in one process.
+    cap = os.environ.get("GRAPHIFY_MAX_WORKERS", "").strip()
+    if cap.isdigit() and int(cap) > 0:
+        cpu = min(cpu, int(cap))
+    return max(1, min(cpu, n_files // 120))
+
+
+_PY_FACT_WORKER_ROOT: Path | None = None
+_PY_FACT_WORKER_AMBIGUOUS: frozenset[str] = frozenset()
+
+
+def _python_facts_worker_init(
+    language_overrides: dict[str, str],
+    root_str: str,
+    ambiguous_python_modules: frozenset[str],
+) -> None:
+    """Pool initializer: spawned workers start with no language overrides."""
+    global _PY_FACT_WORKER_ROOT, _PY_FACT_WORKER_AMBIGUOUS
+    set_language_overrides(language_overrides)
+    _PY_FACT_WORKER_ROOT = Path(root_str)
+    _PY_FACT_WORKER_AMBIGUOUS = ambiguous_python_modules
+
+
+def _python_facts_for_file_task(
+    path_str: str,
+) -> tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]:
+    """Pool task: one file's Python facts plus raw-call binding metadata."""
+    root = _PY_FACT_WORKER_ROOT or Path(".")
+    return _collect_python_facts_for_path(
+        Path(path_str),
+        root,
+        _PY_FACT_WORKER_AMBIGUOUS,
+    )
+
+
+def _python_facts_parallel(
+    py_paths: list[Path],
+    root: Path,
+    ambiguous_python_modules: set[str],
+    workers: int,
+) -> list[tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]] | None:
+    """Per-file Python facts via a spawn pool, in ``py_paths`` order."""
+    import concurrent.futures
+
+    try:
+        from graphify.extract import _spawn_cannot_reimport_main
+
+        if _spawn_cannot_reimport_main():
+            return None
+    except Exception:
+        # Import not available (or raised): the serial pass is always correct.
+        pass
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_python_facts_worker_init,
+            initargs=(
+                get_language_overrides(),
+                str(root),
+                frozenset(ambiguous_python_modules),
+            ),
+        ) as pool:
+            chunksize = max(1, len(py_paths) // (workers * 4))
+            return list(
+                pool.map(
+                    _python_facts_for_file_task,
+                    [str(p) for p in py_paths],
+                    chunksize=chunksize,
+                )
+            )
+    except Exception:
+        return None
+
+
 def _collect_python_symbol_resolution_facts(
     paths: list[Path],
     root: Path,
@@ -3736,149 +4250,37 @@ def _collect_python_symbol_resolution_facts(
         if source_file and not call.get("is_member_call") and not call.get("indirect"):
             calls_by_file.setdefault(_resolve_cached(source_file), []).append(call)
 
+    root_resolved = _resolve_cached(root)
+    workers = _python_fact_workers(len(py_paths))
+    if workers > 1:
+        results = _python_facts_parallel(py_paths, root, ambiguous_python_modules, workers)
+        if results is not None:
+            for path, (per_file, imported_names, local_import_scopes) in zip(py_paths, results):
+                _extend_symbol_resolution_facts(facts, per_file)
+                _apply_python_import_bindings(
+                    path,
+                    root_resolved,
+                    calls_by_file,
+                    imported_names,
+                    local_import_scopes,
+                )
+            return
+
     # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
-        parsed = _parse_python_tree(path)
-        if parsed is None:
-            continue
-        source, root_node = parsed
-        imported_names: dict[str, tuple[str, str, str | None]] = {}
-        local_import_scopes: dict[str, list[tuple[int, int]]] = {}
-        top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
-
-        # A function-local import binds its name only inside that function's own
-        # body, not the whole file: tag every import_from_statement found while
-        # walking each top-level def/method body with that body's own (plain,
-        # unsalted) id, the same id a bare call inside it gets as its
-        # facts.uses source_id below. _apply_symbol_resolution_facts then binds
-        # the alias only for a use whose source_id matches, so it cannot leak
-        # into an unrelated sibling function's own same-named call (#5421's
-        # second, deferred scenario -- distinct from local_import_scopes above,
-        # which guards the separate raw_calls direct-call fallback for #5229).
-        import_scope_by_node_id: dict[int, str] = {}
-        for scope_source_id, body in top_level_bodies:
-            for node in _walk_python_tree(body):
-                if node.type == "import_from_statement":
-                    import_scope_by_node_id[node.id] = scope_source_id
-
-        for node in _walk_python_tree(root_node):
-            if node.type in ("import_statement", "import_from_statement"):
-                scope = node.parent
-                while scope is not None and scope.type not in (
-                    "module", "function_definition", "class_definition", "lambda",
-                ):
-                    scope = scope.parent
-                if scope is not None and scope.type == "function_definition":
-                    for _, local in _python_imported_names(node, source):
-                        local_import_scopes.setdefault(local, []).append((scope.start_byte, scope.end_byte))
-            if node.type != "import_from_statement":
-                continue
-            module = _python_import_from_module(node, source)
-            if module is None:
-                continue
-            level, module_name = module
-            if level == 0 and _make_id(module_name) in ambiguous_python_modules:
-                continue
-            target_path = _resolve_python_module_path(module_name, path, root, level)
-            if node.parent is not None and node.parent.type == "module":
-                for imported, local in _python_imported_names(node, source):
-                    imported_names[local] = (
-                        imported, module_name if level == 0 else "",
-                        str(target_path) if target_path is not None else None,
-                    )
-            if target_path is not None:
-                # #1146: `from pkg import submod` — if the target is a package
-                # (__init__.py) and an imported name matches a submodule file on
-                # disk, emit a file-level import edge to that submodule rather
-                # than only to the package.
-                pkg_dir = (
-                    target_path.parent
-                    if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
-                    else None
-                )
-            else:
-                # A PEP 420 namespace package: the module names a directory with
-                # no __init__.py, so there is no module file to resolve to, but
-                # the names it imports can still be submodule files on disk.
-                # Without this branch `from . import brain` in such a package
-                # emitted nothing, and `brain.think()` never became an edge.
-                pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
-                if pkg_dir is None:
-                    continue
-            for imported_name, local_name in _python_imported_names(node, source):
-                line = node.start_point[0] + 1
-                if pkg_dir is not None:
-                    sub_py = pkg_dir / f"{imported_name}.py"
-                    sub_pkg = pkg_dir / imported_name / "__init__.py"
-                    submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
-                    if submodule is None:
-                        submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
-                    if submodule is not None:
-                        imported_module = (
-                            f"{module_name}.{imported_name}"
-                            if module_name else imported_name
-                        )
-                        if (
-                            level == 0
-                            and _make_id(imported_module) in ambiguous_python_modules
-                        ):
-                            continue
-                        facts.module_imports.append((path, submodule, line, local_name))
-                        continue
-                if target_path is None:
-                    continue  # a namespace package owns no symbols of its own to bind
-                facts.imports.append(
-                    _SymbolImportFact(
-                        path, local_name, target_path, imported_name, line,
-                        import_scope_by_node_id.get(node.id),
-                    )
-                )
-                if path.stem == "__init__" and not _python_import_in_function(node):
-                    # A function-local import in a package __init__ binds only inside that
-                    # function; it is not a package re-export (review of #5428).
-                    facts.exports.append(
-                        _SymbolExportFact(
-                            path,
-                            local_name,
-                            line,
-                            target_path=target_path,
-                            target_name=imported_name,
-                        )
-                    )
-
-        # Constrain direct-call fallback to the explicitly imported name and
-        # module, including imports the fact resolver could not resolve (#5229).
-        # Only unconditional top-level imports apply file-wide. For explicitly
-        # supplied files outside the scan root, failure to resolve a module does
-        # not establish that it is external; retain their existing fallback.
-        if _resolve_cached(path).is_relative_to(_resolve_cached(root)):
-            for call in calls_by_file.get(_resolve_cached(path), []):
-                if call.get("callee") in imported_names:
-                    scopes = local_import_scopes.get(call["callee"], ())
-                    site = call.get("_python_call_site")
-                    if scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
-                        continue  # A nearer import shadows the module binding.
-                    call["_python_import_binding"] = imported_names[call["callee"]]
-
-        param_shadowed = _python_param_shadow_checker(source)
-        for source_id, body in top_level_bodies:
-            for node in _walk_python_tree(body):
-                imported_name = _python_call_identifier(node, source)
-                if imported_name is None:
-                    continue
-                # A parameter named like an import hides it (#5418).
-                if param_shadowed(node, imported_name):
-                    continue
-                facts.uses.append(
-                    _SymbolUseFact(
-                        path,
-                        source_id,
-                        imported_name,
-                        "calls",
-                        "call",
-                        node.start_point[0] + 1,
-                    )
-                )
+        per_file, imported_names, local_import_scopes = _collect_python_facts_for_path(
+            path,
+            root,
+            ambiguous_python_modules,
+        )
+        _extend_symbol_resolution_facts(facts, per_file)
+        _apply_python_import_bindings(
+            path,
+            root_resolved,
+            calls_by_file,
+            imported_names,
+            local_import_scopes,
+        )
 
 def _collect_js_reexport_context(
     paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
@@ -4008,6 +4410,7 @@ def _resolve_cross_file_imports(
     """
     try:
         import tree_sitter_python  # noqa: F401  (availability check only)
+        from tree_sitter import QueryCursor
     except ImportError:
         return []
     ambiguous_python_modules = ambiguous_python_modules or set()
@@ -4042,6 +4445,13 @@ def _resolve_cross_file_imports(
                 stem_to_entities.setdefault(fq_stem, {})[label] = nid
                 if src_path.stem not in bare_to_qualified:
                     bare_to_qualified[src_path.stem] = fq_stem
+    # Every stem under each path suffix that follows a separator, so an
+    # absolute import's suffix lookup is one dict hit instead of a scan of
+    # every stem per import. Lists keep stem_to_entities order.
+    stems_by_suffix: dict[str, list[str]] = {}
+    for fq in stem_to_entities:
+        for match in re.finditer(r"[/\\]", fq):
+            stems_by_suffix.setdefault(fq[match.end():], []).append(fq)
 
     # Pass 2: for each file, find `from .X import A, B, C`, then attribute the
     # `uses` edge to the specific local symbol (class OR function) whose body
@@ -4137,10 +4547,7 @@ def _resolve_cross_file_imports(
                     if dotted_as_path in stem_to_entities:
                         target_fq = dotted_as_path
                     else:
-                        suffix_matches = [
-                            fq for fq in stem_to_entities
-                            if fq.endswith(f"/{dotted_as_path}") or fq.endswith(f"\\{dotted_as_path}")
-                        ]
+                        suffix_matches = stems_by_suffix.get(dotted_as_path, [])
                         if len(suffix_matches) == 1:
                             target_fq = suffix_matches[0]
                         else:
@@ -4187,30 +4594,59 @@ def _resolve_cross_file_imports(
                 if tgt_nid:
                     import_targets[local_name] = tgt_nid
 
-        def visit(node, current_nid: str | None) -> None:
-            # Identifiers inside an import statement are the import itself, not a
-            # real use — resolve the import here and don't descend into it.
-            if node.type == "import_from_statement":
-                resolve_import(node)
-                return
-            # Attribute references to the top-level symbol that contains them: a
-            # class is a unit (a reference inside one of its methods counts for
-            # the class, matching the documented DigestAuth->Response edge), and
-            # a module-level function is its own source. Only set at module scope
-            # (current_nid is None) so nested defs never override the container.
-            if current_nid is None and node.type in ("class_definition", "function_definition"):
-                name_node = node.child_by_field_name("name")
-                if name_node is not None:
-                    mapped = name_to_nid.get(_text(name_node))
-                    if mapped is not None:
-                        current_nid = mapped
-            if node.type == "identifier" and current_nid is not None:
-                slot = ref_sources.setdefault(_text(node), {})
-                slot.setdefault(current_nid, node.start_point[0] + 1)
-            for child in node.children:
-                visit(child, current_nid)
+        structure_query, identifier_query = _python_reference_queries()
+        structure = QueryCursor(structure_query).captures(root_node)
+        # Imports never nest, so start order is the preorder a full walk visits
+        # them in, which keeps import_targets' insertion and overwrite order.
+        import_nodes = sorted(structure.get("import", ()), key=lambda n: n.start_byte)
+        for node in import_nodes:
+            resolve_import(node)
 
-        visit(root_node, None)
+        # ref_sources is only read for imported names, so a file that imports
+        # nothing resolvable needs no identifier pass at all.
+        if import_targets:
+            # Attribute a reference to the outermost definition that maps to a
+            # local symbol: a class is a unit (a reference inside one of its
+            # methods counts for the class, matching the documented
+            # DigestAuth->Response edge), and a module-level function is its own
+            # source. Definitions nested in an owner never override it; ones
+            # nested in an unmapped definition still can. Trees nest properly,
+            # so a start before the current owner's end means "inside it".
+            owner_starts: list[int] = []
+            owners: list[tuple[int, str]] = []
+            for node in sorted(structure.get("definition", ()), key=lambda n: n.start_byte):
+                if owners and node.start_byte < owners[-1][0]:
+                    continue
+                name_node = node.child_by_field_name("name")
+                if name_node is None:
+                    continue
+                mapped = name_to_nid.get(_text(name_node))
+                if mapped is not None:
+                    owner_starts.append(node.start_byte)
+                    owners.append((node.end_byte, mapped))
+            # Identifiers inside an import statement are the import itself, not
+            # a real use.
+            import_starts = [node.start_byte for node in import_nodes]
+            import_ends = [node.end_byte for node in import_nodes]
+            references = []
+            if owners:
+                for node in QueryCursor(identifier_query).captures(root_node).get("identifier", ()):
+                    name = _text(node)
+                    if name not in import_targets:
+                        continue
+                    start = node.start_byte
+                    owner = bisect.bisect_right(owner_starts, start) - 1
+                    if owner < 0 or start >= owners[owner][0]:
+                        continue
+                    imp = bisect.bisect_right(import_starts, start) - 1
+                    if imp >= 0 and start < import_ends[imp]:
+                        continue
+                    references.append((start, name, owners[owner][1], node.start_point[0] + 1))
+            # Document order is the preorder of these leaves, so the first
+            # reference per (name, owner) keeps its line and owner order.
+            references.sort()
+            for _, name, owner_nid, line in references:
+                ref_sources.setdefault(name, {}).setdefault(owner_nid, line)
 
         for name, tgt_nid in import_targets.items():
             for src_nid, line in ref_sources.get(name, {}).items():
@@ -4274,9 +4710,9 @@ def _cpp_source_key(source_file: str | Path, root: Path) -> str:
     if not source_file:
         return ""
     try:
-        path = (root / source_file).resolve()
+        path = _resolve_cached(root / source_file)
         try:
-            return os.path.relpath(path, root.resolve()).replace("\\", "/")
+            return os.path.relpath(path, _resolve_cached(root)).replace("\\", "/")
         except ValueError:
             # No relative path to a root on another Windows drive; the absolute
             # path is still a distinct identity for the file.
@@ -4938,18 +5374,43 @@ def _resolve_cross_file_java_imports(
     return new_edges
 
 
+@functools.cache
+def _java_declaration_query():
+    import tree_sitter_java as tsjava
+    from tree_sitter import Language, Query
+
+    return Query(Language(tsjava.language()), "[(package_declaration) (import_declaration)] @decl")
+
+
+def _java_declarations(root_node) -> list:
+    """Every package and import declaration in a Java tree, in preorder.
+
+    They are normally children of the root, but the grammar also accepts them as
+    block statements and error recovery can leave them under an ERROR node, so
+    the whole tree is searched. A query does that search in C: walking every node
+    in Python cost seconds per pass on a large corpus.
+    """
+    from tree_sitter import QueryCursor
+
+    nodes = [match[1]["decl"][0] for match in QueryCursor(_java_declaration_query()).matches(root_node)]
+    return sorted(nodes, key=lambda n: (n.start_byte, -n.end_byte))
+
+
 def _java_import_rows(root_node, source: bytes) -> list[tuple[str, str, int]]:
     """Each non-wildcard import in a Java tree as (name, package, line), in source order."""
     rows: list[tuple[str, str, int]] = []
-
-    def walk(n) -> None:
+    skip_end = 0  # nothing inside a skipped import is read
+    for n in _java_declarations(root_node):
+        if n.start_byte < skip_end:
+            continue
         if n.type == "import_declaration":
             raw = _read_text(n, source).strip()
             body = raw[len("import"):].strip().rstrip(";").strip()
             if body.startswith("static "):
                 body = body[len("static "):].strip()
             if body.endswith(".*"):
-                return
+                skip_end = n.end_byte
+                continue
             parts = body.split(".")
             last = parts[-1]
             imp_pkg = ".".join(parts[:-1])
@@ -4957,10 +5418,6 @@ def _java_import_rows(root_node, source: bytes) -> list[tuple[str, str, int]]:
                 last = parts[-2]
                 imp_pkg = ".".join(parts[:-2])
             rows.append((last, imp_pkg, n.start_point[0] + 1))
-        for child in n.children:
-            walk(child)
-
-    walk(root_node)
     return rows
 
 
@@ -4981,26 +5438,30 @@ def _go_import_path_for_file(
 
     module_dir: Path | None = None
     module_path: str | None = None
-    for candidate in (directory, *directory.parents):
-        if candidate in cache:
-            cached = cache[candidate]
-            if cached:
-                module_dir, module_path = candidate, cached
+    if directory in _GO_MODULE_DIR_CACHE:
+        module_dir, module_path = _GO_MODULE_DIR_CACHE[directory]
+    else:
+        for candidate in (directory, *directory.parents):
+            if candidate in cache:
+                cached = cache[candidate]
+                if cached:
+                    module_dir, module_path = candidate, cached
+                break
+            go_mod = candidate / "go.mod"
+            if not go_mod.is_file():
+                continue
+            try:
+                match = re.search(
+                    r"(?m)^\s*module\s+([^\s]+)",
+                    go_mod.read_text(encoding="utf-8"),
+                )
+            except (OSError, UnicodeError):
+                match = None
+            module_dir = candidate
+            module_path = match.group(1) if match else None
+            cache[candidate] = module_path
             break
-        go_mod = candidate / "go.mod"
-        if not go_mod.is_file():
-            continue
-        try:
-            match = re.search(
-                r"(?m)^\s*module\s+([^\s]+)",
-                go_mod.read_text(encoding="utf-8"),
-            )
-        except (OSError, UnicodeError):
-            match = None
-        module_dir = candidate
-        module_path = match.group(1) if match else None
-        cache[candidate] = module_path
-        break
+        _GO_MODULE_DIR_CACHE[directory] = (module_dir, module_path)
 
     if not module_dir or not module_path:
         return None
@@ -5166,9 +5627,10 @@ def _resolve_java_type_references(
             continue
         pkg = ""
         imps: dict[str, str] = {}
-
-        def walk(n) -> None:
-            nonlocal pkg
+        skip_end = 0  # nothing inside a skipped import is read
+        for n in _java_declarations(tree.root_node):
+            if n.start_byte < skip_end:
+                continue
             if n.type == "package_declaration":
                 pkg = _read_text(n, source).strip()[len("package"):].strip().rstrip(";").strip()
             elif n.type == "import_declaration":
@@ -5176,14 +5638,11 @@ def _resolve_java_type_references(
                 if body.startswith("static "):
                     body = body[len("static "):].strip()
                 if body.endswith(".*") or "." not in body:
-                    return
+                    skip_end = n.end_byte
+                    continue
                 simple = body.split(".")[-1]
                 if simple and simple[0].isupper():
                     imps[simple] = body
-            for child in n.children:
-                walk(child)
-
-        walk(tree.root_node)
         for s in srcs:
             pkg_by_file[s] = pkg
             imports_by_file[s] = imps
